@@ -1,0 +1,598 @@
+openapi: 3.0.3
+info:
+  title: JobFlow API
+  version: 1.0.0
+  description: |
+    REST API for a multi-tenant distributed job processing platform built with Express.
+
+    PostgreSQL is the authoritative store for job state. An accepted job and its
+    initial audit and outbox events are committed atomically before the API responds.
+    Queue publication and execution are asynchronous. Workers use at-least-once
+    delivery; handlers must be idempotent or deduplicate business side effects.
+    Exactly-once execution is not guaranteed.
+
+    This is the target contract for the completed platform. Milestone 1 implements
+    submission, retrieval, listing, queued cancellation and basic health. Worker
+    execution, idempotency, running cancellation and operational metrics are
+    introduced in subsequent milestones. Do not advertise guarantees before they
+    are implemented and tested.
+servers:
+  - url: http://localhost:3000
+    description: Local development
+security:
+  - ClientBearerAuth: []
+tags:
+  - name: Jobs
+    description: Submit, inspect and cancel asynchronous jobs.
+  - name: Operations
+    description: Service health and operational metrics.
+paths:
+  /v1/jobs:
+    post:
+      tags: [Jobs]
+      summary: Submit a job
+      operationId: createJob
+      description: |
+        Authenticates the client, validates the registered job type and its payload,
+        and durably persists a QUEUED job. Returns after the database transaction
+        commits, without waiting for the queue or a worker. If an idempotency key
+        is supplied, it is scoped to the authenticated tenant. Reusing an unexpired
+        key with the same normalized request returns the original job; using it
+        with a different request returns 409. Concurrent equivalent submissions
+        must resolve to one logical job. Keys are retained for 24 hours from creation.
+        Tenant identity is derived from the credential, never from the request body.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateJobRequest'
+            examples:
+              report:
+                summary: Generate a report
+                value:
+                  type: generate_report
+                  priority: 5
+                  payload:
+                    reportId: report-123
+                    format: pdf
+              document:
+                summary: Parse a document
+                value:
+                  type: parse_document
+                  payload:
+                    documentId: doc-123
+              notification:
+                summary: Send a notification
+                value:
+                  type: send_notification
+                  payload:
+                    notificationId: notification-123
+      responses:
+        '202':
+          description: Job durably accepted. Execution has not necessarily started.
+          headers:
+            Location:
+              description: Relative URI of the accepted job.
+              schema:
+                type: string
+                example: /v1/jobs/550e8400-e29b-41d4-a716-446655440000
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+              example:
+                id: 550e8400-e29b-41d4-a716-446655440000
+                type: generate_report
+                status: QUEUED
+                priority: 5
+                createdAt: '2026-11-25T16:00:00Z'
+                updatedAt: '2026-11-25T16:00:00Z'
+                attemptCount: 0
+                startedAt: null
+                completedAt: null
+                nextRetryAt: null
+                cancelRequestedAt: null
+                result: null
+                error: null
+        '200':
+          description: Idempotent replay; returns the original job in its current state.
+          headers:
+            Location:
+              description: Relative URI of the original job.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: An unexpired idempotency key is already bound to a different request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: IDEMPOTENCY_KEY_CONFLICT
+                  message: This idempotency key is already associated with a different request.
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Jobs]
+      summary: List jobs
+      operationId: listJobs
+      description: |
+        Returns only the authenticated tenant's jobs, ordered by createdAt descending
+        and id descending. Use the opaque nextCursor for the next page, preserving
+        the filters. A cursor does not represent a consistent historical snapshot.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/JobStatus'
+        - name: type
+          in: query
+          schema:
+            $ref: '#/components/schemas/JobType'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          description: Opaque continuation cursor from the previous page.
+          schema:
+            type: string
+            maxLength: 2048
+      responses:
+        '200':
+          description: Paginated job history.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [Jobs]
+      summary: Retrieve a job
+      operationId: getJob
+      description: Returns the current persisted state, timings and sanitized result metadata. Jobs owned by other tenants are indistinguishable from nonexistent jobs.
+      responses:
+        '200':
+          description: Current job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/jobs/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      tags: [Jobs]
+      summary: Request job cancellation
+      operationId: cancelJob
+      description: |
+        Atomically cancels QUEUED or RETRY_WAIT jobs. For a cancellable RUNNING job,
+        records a cooperative cancellation request; the job remains RUNNING until
+        the worker acknowledges cancellation or finishes. A request is not a
+        guarantee that work or side effects will stop. Repeating cancellation of
+        a CANCELLED job returns 200; repeating a pending request returns 202.
+        SUCCEEDED, FAILED and non-cancellable RUNNING jobs return 409.
+        All transitions must be conditional and audited atomically.
+      responses:
+        '200':
+          description: Job is cancelled (including an already cancelled job).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '202':
+          description: Cooperative cancellation requested; job is still running.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Job cannot be cancelled in its current state or does not support running cancellation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: JOB_NOT_CANCELLABLE
+                  message: The job cannot be cancelled in its current state.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /health:
+    get:
+      tags: [Operations]
+      summary: Check API liveness
+      operationId: getLiveness
+      security: []
+      description: Indicates whether the HTTP process is alive. Does not depend on PostgreSQL or Redis availability.
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: up
+  /health/ready:
+    get:
+      tags: [Operations]
+      summary: Check API readiness
+      operationId: getReadiness
+      security: []
+      description: |
+        Indicates whether the API can safely accept durable work. PostgreSQL must
+        be available and admission control must permit submissions. Redis outage
+        alone does not make the API unready when the transactional outbox can
+        safely buffer work. Returns no sensitive dependency details.
+      responses:
+        '200':
+          description: Ready to accept requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: up
+        '503':
+          description: Not ready to accept work.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: down
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Retrieve Prometheus metrics
+      operationId: getMetrics
+      security:
+        - OperatorBearerAuth: []
+      description: |
+        Operator-only scrape endpoint. Exposes bounded-cardinality metrics for
+        request duration, accepted jobs, job outcomes, queue wait time, backlog,
+        worker execution and recovery. Do not put tenant IDs, job IDs, payloads
+        or credentials into metric labels.
+      responses:
+        '200':
+          description: Prometheus text exposition.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP jobflow_jobs_accepted_total Number of newly accepted jobs.
+                # TYPE jobflow_jobs_accepted_total counter
+                jobflow_jobs_accepted_total 42
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    ClientBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
+      description: Tenant-scoped opaque API key sent as Authorization Bearer credentials. Provisioning is outside this API contract.
+    OperatorBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
+      description: Separate operator credential authorized to scrape operational metrics.
+  parameters:
+    JobId:
+      name: id
+      in: path
+      required: true
+      description: Unique job identifier.
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated key for deduplicating equivalent submissions within the authenticated tenant.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:-]+$'
+        example: report-123-request-1
+  schemas:
+    JobType:
+      type: string
+      minLength: 1
+      maxLength: 100
+      pattern: '^[a-z][a-z0-9_]*$'
+      description: Registered handler name. Examples are illustrative, not an exhaustive enum; unknown or disabled types are rejected at runtime.
+      example: generate_report
+    JobPriority:
+      type: integer
+      minimum: 1
+      maximum: 10
+      default: 5
+      description: Lower numbers have higher scheduling priority. Priority does not guarantee strict execution order or preemption.
+    JobStatus:
+      type: string
+      enum: [QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED, RETRY_WAIT]
+      description: |
+        Legal transitions: QUEUED -> RUNNING or CANCELLED; RUNNING -> SUCCEEDED,
+        FAILED, RETRY_WAIT or CANCELLED (acknowledged cooperative cancellation);
+        RETRY_WAIT -> QUEUED or CANCELLED. SUCCEEDED, FAILED and CANCELLED are
+        terminal. Lost worker claims are recovered through RETRY_WAIT or FAILED
+        according to retry policy. State updates and audit events are atomic;
+        stale attempts cannot overwrite a newer attempt's outcome.
+    CreateJobRequest:
+      type: object
+      additionalProperties: false
+      required: [type, payload]
+      properties:
+        type:
+          $ref: '#/components/schemas/JobType'
+        payload:
+          type: object
+          additionalProperties: true
+          description: Handler-specific JSON input. Validate against the registered handler schema; use durable references for large files and never embed credentials. The API enforces a request size limit.
+          example:
+            reportId: report-123
+            format: pdf
+        priority:
+          $ref: '#/components/schemas/JobPriority'
+    Job:
+      type: object
+      additionalProperties: false
+      required: [id, type, status, priority, createdAt, updatedAt, attemptCount, startedAt, completedAt, nextRetryAt, cancelRequestedAt, result, error]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 550e8400-e29b-41d4-a716-446655440000
+        type:
+          $ref: '#/components/schemas/JobType'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        priority:
+          $ref: '#/components/schemas/JobPriority'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        attemptCount:
+          type: integer
+          minimum: 0
+          description: Number of execution attempts started.
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Time of the first execution attempt, or null.
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Time the job entered a terminal state, or null.
+        nextRetryAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Earliest retry scheduling time while in RETRY_WAIT, otherwise null.
+        cancelRequestedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Time cancellation was first requested, or null.
+        result:
+          type: object
+          nullable: true
+          additionalProperties: false
+          description: Sanitized metadata for a successful job, otherwise null. The raw job payload and result data are not exposed by this contract.
+          properties:
+            outputRef:
+              type: string
+              description: Opaque reference to a durable output; access must be authorized separately.
+              example: output-report-123
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Handler-defined, non-sensitive result metadata.
+        error:
+          type: object
+          nullable: true
+          additionalProperties: false
+          description: Sanitized failure summary for FAILED jobs, otherwise null. No stack traces or secrets.
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: HANDLER_FAILED
+            message:
+              type: string
+              example: The job failed after exhausting its retry budget.
+    JobList:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Job'
+        nextCursor:
+          type: string
+          nullable: true
+          description: Null when there are no more results.
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [up, down]
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: Request validation failed.
+            requestId:
+              type: string
+              description: Correlation identifier for support and logging.
+            details:
+              type: array
+              items:
+                type: object
+                required: [field, message]
+                additionalProperties: false
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+  responses:
+    BadRequest:
+      description: Invalid input, handler type, payload, identifier or pagination cursor.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid credentials.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Authenticated credential lacks permission for this operation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Job does not exist or is outside the authenticated tenant.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: Request exceeds the configured size limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: Tenant request rate or outstanding job quota exceeded.
+      headers:
+        Retry-After:
+          description: Suggested retry delay in seconds, when known.
+          schema:
+            type: integer
+            minimum: 0
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalError:
+      description: Unexpected server error. Submission outcome may be unknown to the client; retry using the same idempotency key.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unavailable:
+      description: Service temporarily cannot handle the operation safely, for example during database outage or global backpressure. Retry with the same idempotency key for submissions.
+      headers:
+        Retry-After:
+          description: Suggested retry delay in seconds, when known.
+          schema:
+            type: integer
+            minimum: 0
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'

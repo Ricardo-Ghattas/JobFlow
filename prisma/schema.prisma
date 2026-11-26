@@ -1,0 +1,204 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ==============================
+// ENUMS
+// ==============================
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  RETRY_WAIT
+}
+
+enum AttemptStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  TIMED_OUT
+  CANCELLED
+  ABANDONED
+}
+
+// ==============================
+// TENANTS
+// ==============================
+
+model tenants {
+  id         Int      @id @default(autoincrement())
+  name       String
+  slug       String   @unique
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  // Relations
+  jobs     jobs[]
+  api_keys api_keys[]
+}
+
+// ==============================
+// API KEYS
+// ==============================
+
+model api_keys {
+  id         Int       @id @default(autoincrement())
+  tenant_id  Int
+  name       String
+  key_hash   String    @unique
+  created_at DateTime  @default(now())
+  expires_at DateTime?
+  revoked_at DateTime?
+
+  // Relations
+  tenant tenants @relation(fields: [tenant_id], references: [id], onDelete: Restrict)
+
+  // Indexes
+  @@index([tenant_id])
+}
+
+// ==============================
+// JOBS
+// ==============================
+
+model jobs {
+  id              Int       @id @default(autoincrement())
+  public_id       String    @unique @default(uuid()) @db.Uuid
+  tenant_id       Int
+  type            String    @db.VarChar(100)
+  payload         Json
+  payload_version Int       @default(1)
+  status          JobStatus @default(QUEUED)
+  priority        Int       @default(5)
+  attempt_count   Int       @default(0)
+  max_attempts    Int       @default(3)
+  version         Int       @default(0)
+
+  // Execution results
+  result        Json?
+  error_code    String?
+  error_message String?
+
+  // Timestamps
+  created_at          DateTime  @default(now())
+  updated_at          DateTime  @updatedAt
+  started_at          DateTime?
+  completed_at        DateTime?
+  next_retry_at       DateTime?
+  cancel_requested_at DateTime?
+
+  // Relations
+  tenant           tenants            @relation(fields: [tenant_id], references: [id], onDelete: Restrict)
+  attempts         job_attempts[]
+  events           job_events[]
+  idempotency_keys idempotency_keys[]
+  outbox_events    outbox_events[]
+
+  // Constraints
+  @@unique([tenant_id, id])
+  // Indexes
+  @@index([tenant_id, created_at, id])
+  @@index([tenant_id, status, created_at, id])
+  @@index([status, priority, created_at])
+  @@index([status, next_retry_at])
+}
+
+// ==============================
+// JOB ATTEMPTS
+// ==============================
+
+model job_attempts {
+  id         Int           @id @default(autoincrement())
+  job_id     Int
+  attempt_no Int
+  worker_id  String
+  status     AttemptStatus @default(RUNNING)
+
+  // Timestamps
+  started_at   DateTime  @default(now())
+  ended_at     DateTime?
+  heartbeat_at DateTime?
+  lease_until  DateTime?
+
+  // Execution errors
+  error_code    String?
+  error_message String?
+
+  // Relations
+  job jobs @relation(fields: [job_id], references: [id], onDelete: Restrict)
+
+  // Constraints
+  @@unique([job_id, attempt_no])
+  // Indexes
+  @@index([status, lease_until])
+}
+
+// ==============================
+// JOB EVENTS
+// ==============================
+
+model job_events {
+  id          Int      @id @default(autoincrement())
+  job_id      Int
+  event_type  String
+  details     Json?
+  occurred_at DateTime @default(now())
+
+  // Relations
+  job jobs @relation(fields: [job_id], references: [id], onDelete: Restrict)
+
+  // Indexes
+  @@index([job_id, occurred_at])
+}
+
+// ==============================
+// IDEMPOTENCY KEYS
+// ==============================
+
+model idempotency_keys {
+  tenant_id    Int
+  key          String   @db.VarChar(128)
+  request_hash String
+  job_id       Int
+  created_at   DateTime @default(now())
+  expires_at   DateTime
+
+  // Relations
+  job jobs @relation(fields: [tenant_id, job_id], references: [tenant_id, id], onDelete: Restrict)
+
+  // Composite primary key
+  @@id([tenant_id, key])
+  // Indexes
+  @@index([tenant_id, job_id])
+  @@index([expires_at])
+}
+
+// ==============================
+// OUTBOX EVENTS
+// ==============================
+
+model outbox_events {
+  id            Int       @id @default(autoincrement())
+  aggregate_id  Int
+  event_type    String
+  payload       Json
+  created_at    DateTime  @default(now())
+  dispatched_at DateTime?
+  attempts      Int       @default(0)
+  last_error    String?
+
+  // Relations
+  job jobs @relation(fields: [aggregate_id], references: [id], onDelete: Restrict)
+
+  // Indexes
+  @@index([aggregate_id])
+  @@index([dispatched_at, created_at])
+}
