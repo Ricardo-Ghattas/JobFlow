@@ -1,0 +1,8 @@
+export enum JobStatus {
+    QUEUED = "QUEUED",
+    RUNNING = "RUNNING",
+    SUCCEEDED = "SUCCEEDED",
+    FAILED = "FAILED",
+    CANCELLED = "CANCELLED",
+    RETRY_WAIT = "RETRY_WAIT",
+}
